@@ -1,0 +1,132 @@
+//! The native CLI and OpenKumite's WASI builder share one conversion.
+use anyhow::{Context, Result, ensure};
+use ok_converter_common::io::Vfs;
+use ok_converter_common::psx::{Pcm, flac};
+use ok_garouden_converter::{Garouden as Disc, audio, scenes, tables};
+use ok_pak_common::builder::{Game, Input, InputKind, Job, Out, Pak, PakBuilder, Part, Renamed, Sources};
+use serde_json::{Value, json};
+
+const LOGIC: &[u8] = include_bytes!("../logic/garouden.wasm");
+const MUSIC: &str = "music";
+pub const FIGHTERS: usize = 41;
+pub const ARENAS: usize = 25;
+
+pub const GAME: Game = Game {
+    id: "garouden",
+    name: "Garouden Breakblow: Fist or Twist",
+    version: env!("CARGO_PKG_VERSION"),
+    data: 1,
+    stage: Some("ALPHA"),
+    inputs: &[Input {
+        id: "garouden",
+        name: "Garouden Breakblow: Fist or Twist",
+        about: "PlayStation 2, Japan (SLPS-25747). Versus CPU, local versus, practice and motion gallery.",
+        choose: "Choose a CHD or ISO, or a ZIP or 7z of the disc.",
+        required: true,
+        kind: InputKind::Image,
+        types: &[],
+        bytes: 1_260_000_000,
+        optional: &[Part { id: MUSIC, name: "Music", bytes: 420_000_000 }],
+    }],
+};
+
+/// The menu pictures, by the resource numbers of the disc.
+const PICTURES: std::ops::Range<usize> = 5220..5694;
+
+/// What the game reads of the converter's files, under the same names.
+fn wanted(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let id = name.split('_').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let keep = match path.split('/').next()? {
+        "images" => matches!(id, 5220 | 5322 | 5323 | 5429..=5504 | 5511..=5586 | 5612..=5634),
+        "sfx" => path.starts_with("sfx/effects/"),
+        "vfx" => name == "HIT_S_t01.png" || name == "GUARD_B_t01.png",
+        _ => true,
+    };
+    keep.then(|| path.to_owned())
+}
+
+/// The songs the game plays: the title, the menus and one for each arena.
+fn played(song: &str) -> bool {
+    song.get(1..3)
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_some_and(|n| matches!(n, 1 | 2 | 5..=19 | 21..=23 | 25..=28 | 30 | 31))
+}
+
+pub struct Garouden;
+
+impl PakBuilder for Garouden {
+    fn games(&self) -> &'static [Game] {
+        &[GAME]
+    }
+    fn logic(&self) -> &'static [u8] {
+        LOGIC
+    }
+    fn build(&self, game: &str, from: &Sources, job: &Job, out: &mut dyn Out) -> Result<()> {
+        ensure!(game == GAME.id, "no game {game}");
+        job.go()?;
+        let image = job.disc(from, game)?;
+        let Disc { res, streams, .. } = Disc::open(&image)?;
+        let music = !from.get(game).is_some_and(|s| s.skip.iter().any(|p| p == MUSIC));
+        // The converter writes from several threads. Pak::take puts its files in order.
+        let work = job.folder(game);
+        let files = Renamed { to: &work, name: &wanted };
+        let step = |text: &str| {
+            (job.log)(&format!("[garouden] {text}"));
+            job.go()
+        };
+        step("Fighters")?;
+        let names = tables::fighter_names(&res, &audio::stream_names(&streams.get(0)));
+        let fighters = scenes::fighters(&res, &files, &names)?;
+        ensure!(fighters.len() == FIGHTERS, "Incomplete fighters");
+        step("Arenas")?;
+        let arenas = scenes::arenas(&res, &files)?;
+        ensure!(arenas.as_array().is_some_and(|a| a.len() == ARENAS), "Incomplete arenas");
+        step("Pictures")?;
+        let images = scenes::images(&res, &files, PICTURES)?;
+        tables::effects(&res, &files)?;
+        step("Sound")?;
+        audio::banks(&res, &files)?;
+        let mut songs = vec![];
+        if music {
+            step("Music")?;
+            let song = |name: &str, pcm: &[Vec<i16>]| {
+                job.go()?;
+                let file = format!("music/{name}.flac");
+                if played(name) {
+                    let [left, right] = pcm else { anyhow::bail!("{name} is not stereo") };
+                    let samples = left.iter().zip(right).flat_map(|(l, r)| [*l, *r]).collect();
+                    files.write(&file, &flac(&Pcm { rate: audio::RATE, channels: 2, samples })?)?;
+                }
+                Ok(file)
+            };
+            let list = audio::streams(&streams, &files, &song)?.0;
+            songs = list.as_array().context("no music")?.iter().map(|m| m["file"].clone()).collect();
+            songs.retain(|f| f.as_str().and_then(|f| f.strip_prefix("music/")).is_some_and(played));
+        }
+        let pictures: Vec<&Value> = images.as_array().context("no pictures")?.iter().map(|i| &i["file"]).collect();
+        let pictures: Vec<_> = pictures.into_iter().filter(|f| f.as_str().and_then(wanted).is_some()).collect();
+        let index = json!({"format": 1, "fighters": fighters, "arenas": arenas, "pictures": pictures, "music": songs});
+        files.write("index.json", index.to_string().as_bytes())?;
+        step("Writing the pak")?;
+        let pak = Pak::new(&GAME, LOGIC, job, out)?;
+        pak.take(&work)?;
+        pak.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_the_game_reads_is_kept() {
+        for path in ["models/fighters/c01_tan.glb", "sfx/effects/common_045.wav", "images/x/5429_Lp1_01_1.png"] {
+            assert_eq!(wanted(path).as_deref(), Some(path));
+        }
+        for path in ["sfx/voices/sys_str_01.wav", "images/x/5325_y.png", "vfx/blood_spot.png"] {
+            assert_eq!(wanted(path), None, "{path}");
+        }
+        assert!(played("m01_title") && played("m26_pre_temp.flac") && !played("m41_ending"));
+    }
+}
