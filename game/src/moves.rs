@@ -175,6 +175,14 @@ const OTHER: [&str; 29] = [
 ];
 
 impl Kit {
+    pub fn motions(&self) -> impl Iterator<Item = &Motion> {
+        let sided = [&self.block, &self.hurt, &self.stagger, &self.fall];
+        let some = [&self.stand, &self.reach, &self.intro, &self.win];
+        some.into_iter()
+            .chain(self.walk.iter().chain(&self.guard).chain(&self.down).chain(&self.rise))
+            .chain(self.strikes.as_flattened().iter().chain(self.throws.as_flattened()))
+            .chain(sided.into_iter().flat_map(|s| s.as_flattened()))
+    }
     /// The strongest strike, the secret technique's.
     // shortcut: the original has one for each fighter, until its move tables are decoded.
     pub fn secret(&self) -> &Motion {

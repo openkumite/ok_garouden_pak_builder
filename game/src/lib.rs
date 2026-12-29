@@ -1,10 +1,12 @@
 //! Garouden Breakblow for OpenKumite: fights on one computer or online with the player's own converted disc.
+#![cfg_attr(not(feature = "game"), allow(dead_code))]
 mod body;
 mod cpu;
-mod fight;
-mod model;
+pub mod fight;
+pub mod model;
 mod moves;
 mod online;
+mod pose;
 mod screen;
 mod ui;
 mod view;
@@ -51,25 +53,25 @@ pub enum Course {
 }
 
 #[derive(Deserialize)]
-struct Index {
+pub struct Index {
     format: u32,
-    fighters: Vec<Fighter>,
-    arenas: Vec<Arena>,
-    pictures: Vec<String>,
+    pub fighters: Vec<Fighter>,
+    pub arenas: Vec<Arena>,
+    pub pictures: Vec<String>,
     screens: Vec<String>,
-    music: Vec<String>,
+    pub music: Vec<String>,
 }
 #[derive(Deserialize)]
-struct Fighter {
+pub struct Fighter {
     id: String,
-    file: String,
-    costumes: Vec<String>,
+    pub file: String,
+    pub costumes: Vec<String>,
 }
 #[derive(Deserialize)]
-struct Arena {
+pub struct Arena {
     id: String,
-    file: String,
-    walls: Vec<Vec<[f32; 2]>>,
+    pub file: String,
+    pub walls: Vec<Vec<[f32; 2]>>,
 }
 
 fn read(file: &str) -> Result<Vec<u8>> {
@@ -84,6 +86,38 @@ fn cycle(i: usize, by: isize, count: usize) -> usize {
 
 fn square(x: f32, z: f32) -> Vec<[f32; 2]> {
     vec![[-x, -z], [-x, z], [x, z], [x, -z]]
+}
+
+impl Index {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut index: Self = serde_json::from_slice(bytes)?;
+        ensure!(index.format == 3 && index.fighters.len() > 1 && !index.arenas.is_empty(), "build this pak again");
+        // The dojo again, with a box in its middle that was never finished: the disc's own game does not use it.
+        index.arenas.retain(|a| a.id != "ring14");
+        // shortcut: a guess, until the edge of the cherry trees is known: they have no collision file.
+        index.arenas.iter_mut().filter(|a| a.walls.is_empty()).for_each(|a| a.walls = vec![square(6., 6.)]);
+        Ok(index)
+    }
+    /// The fighters by their places on the choice.
+    pub fn order(&self) -> Vec<usize> {
+        let place = |i: &usize| {
+            let n = self.fighters[*i].number();
+            GRID.iter().position(|g| *g == n).unwrap_or(CELLS + *i)
+        };
+        let mut order: Vec<usize> = (0..self.fighters.len()).collect();
+        order.sort_by_key(place);
+        order
+    }
+    /// The file of a portrait by the disc for a fighter's costume, or of the fighter in other clothes. Some have none.
+    pub fn portrait(&self, fighter: &Fighter, costume: usize) -> Option<&str> {
+        let label = fighter.costumes.get(costume)?;
+        let mut words = label.split(' ').skip(1);
+        let (number, player) = (words.next()?, words.next()?.get(..1)?);
+        let who = fighter.id.trim_start_matches('c');
+        let tries = [format!("_Lp{player}_{who}_{number}"), format!("_Lp1_{who}_{number}")];
+        let has = |n: String| self.pictures.iter().find(|p| p.ends_with(&format!("{n}.png"))).map(String::as_str);
+        tries.into_iter().find_map(has).or_else(|| (0..5).find_map(|n| has(format!("_Lp1_{who}_{n}"))))
+    }
 }
 
 impl Fighter {
@@ -136,6 +170,27 @@ impl Fighter {
             "c93" => "UMEKAWA (ANOTHER 3)",
             _ => "?",
         }
+    }
+}
+
+/// The sounds of an event, and how loud. The disc does not say which one is for what: these were picked by their shape.
+pub(crate) fn heard(event: Event, n: u32, who: impl Fn(usize) -> u32) -> Vec<(String, f32)> {
+    let one = |name: &str, volume| (name.to_owned(), volume);
+    // The first of them has ten voices from 0 on, the others from 10. The other Tanba speaks as Tanba.
+    let voice = |side, k: u32| match who(side) {
+        1 | 90 => format!("c01_{k:03}"),
+        id => format!("c{id:02}_{:03}", 10 + k),
+    };
+    match event {
+        Event::Swing => vec![one(["common_066", "common_069", "common_070"][n as usize % 3], 0.5)],
+        Event::Block => vec![one("common_035", 0.6)],
+        Event::Fight => vec![one("system_008", 0.7)],
+        Event::Over => vec![one("common_058", 0.9)],
+        Event::Hit { side, heavy } => {
+            let blow = if heavy { "common_047" } else { ["common_041", "common_045"][n as usize % 2] };
+            vec![one(blow, 0.9), (voice(side, n % 4), 0.7)]
+        }
+        Event::Slam(side) => vec![one("common_048", 1.), (voice(side, 4 + n % 4), 0.8)],
     }
 }
 
@@ -251,18 +306,8 @@ struct Garouden {
 
 impl Garouden {
     fn open() -> Result<Self> {
-        let mut index: Index = serde_json::from_slice(&read("index.json")?)?;
-        ensure!(index.format == 3 && index.fighters.len() > 1 && !index.arenas.is_empty(), "build this pak again");
-        // The dojo again, with a box in its middle that was never finished: the disc's own game does not use it.
-        index.arenas.retain(|a| a.id != "ring14");
-        // shortcut: a guess, until the edge of the cherry trees is known: they have no collision file.
-        index.arenas.iter_mut().filter(|a| a.walls.is_empty()).for_each(|a| a.walls = vec![square(6., 6.)]);
-        let place = |i: &usize| {
-            let n = index.fighters[*i].number();
-            GRID.iter().position(|g| *g == n).unwrap_or(CELLS + *i)
-        };
-        let mut order: Vec<usize> = (0..index.fighters.len()).collect();
-        order.sort_by_key(place);
+        let index = Index::parse(&read("index.json")?)?;
+        let order = index.order();
         let scene = |id: &str, base, eye| {
             let of = |f: &&String| f.split('/').next_back().is_some_and(|n| n.starts_with(id));
             Screen::open(index.screens.iter().find(of).with_context(|| format!("no scene {id}"))?, base, eye)
@@ -380,16 +425,10 @@ impl Garouden {
     fn fighter(&self, side: usize) -> &Fighter {
         &self.index.fighters[self.picks[side].id]
     }
-    /// The disc's portrait of this pick, or of the fighter in other clothes. Some have none.
+    /// The disc's portrait of this pick.
     fn portrait(&self, side: usize) -> Option<String> {
-        let f = self.fighter(side);
-        let label = f.costumes.get(self.picks[side].costume)?;
-        let mut words = label.split(' ').skip(1);
-        let (number, player) = (words.next()?, words.next()?.get(..1)?);
-        let who = f.id.trim_start_matches('c');
-        let tries = [format!("_Lp{player}_{who}_{number}"), format!("_Lp1_{who}_{number}")];
-        let has = |n: &String| self.index.pictures.iter().any(|p| p.ends_with(&format!("{n}.png")));
-        tries.into_iter().find(has).or_else(|| (0..5).map(|n| format!("_Lp1_{who}_{n}")).find(has))
+        let file = self.index.portrait(self.fighter(side), self.picks[side].costume)?;
+        Some(file.trim_end_matches(".png").to_owned())
     }
     /// Keeps the menu's pictures on the current picks.
     fn pictures(&mut self) -> Result<()> {
@@ -495,7 +534,8 @@ impl Garouden {
             seconds: SECONDS[usize::from(seconds)] * if self.mode() == Mode::Duel { 2 } else { 3 } / 2,
             practice: self.course == Course::Training,
         };
-        let mut fight = Fight::new(rules, kits, self.index.arenas[self.arena].walls.clone());
+        let mut fight =
+            Fight::new(rules, kits.into_iter().map(Into::into).collect(), self.index.arenas[self.arena].walls.clone());
         if survival {
             (fight.players[0].hp, fight.players[0].trail) = (self.health, self.health);
         }
@@ -512,25 +552,11 @@ impl Garouden {
             sdk::sound_file(SoundFile { path: &path, volume, speed: 1., voice: None, loop_at: None });
         }
     }
-    /// The disc does not say which sound is for what: these were picked by their shape.
     fn sounds(&mut self) {
         let Some(f) = &mut self.fight else { return };
         let (n, events) = (f.ticks, std::mem::take(&mut f.events));
-        for e in events {
-            match e {
-                Event::Swing => self.sound(["common_066", "common_069", "common_070"][n as usize % 3], 0.5),
-                Event::Block => self.sound("common_035", 0.6),
-                Event::Fight => self.sound("system_008", 0.7),
-                Event::Over => self.sound("common_058", 0.9),
-                Event::Hit { side, heavy } => {
-                    self.sound(if heavy { "common_047" } else { ["common_041", "common_045"][n as usize % 2] }, 0.9);
-                    self.sound(&format!("{}_{:03}", self.fighter(side).id, n % 4), 0.7);
-                }
-                Event::Slam(side) => {
-                    self.sound("common_048", 1.);
-                    self.sound(&format!("{}_{:03}", self.fighter(side).id, 4 + n % 4), 0.8);
-                }
-            }
+        for (name, volume) in events.into_iter().flat_map(|e| heard(e, n, |side| self.fighter(side).number())) {
+            self.sound(&name, volume);
         }
     }
 
@@ -818,6 +844,7 @@ impl Game for App {
         self.run(|g| g.draw(size));
     }
 }
+#[cfg(feature = "game")]
 sdk::game!(App);
 
 #[cfg(test)]

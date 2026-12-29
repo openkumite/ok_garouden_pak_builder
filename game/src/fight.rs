@@ -1,13 +1,20 @@
 //! The fight, 60 ticks a second: made of the disc's motions, with rules of this pak's own.
+pub mod guest;
+
 use crate::{
     body,
-    moves::{Kit, LEVELS, Level, Motion},
+    moves::{Kit, LEVELS, Level, Motion, Strike},
 };
 use glam::{Vec2, Vec3};
 use kumite_sdk::button::{DOWN, LEFT, RIGHT, UP};
-use std::f32::consts::{PI, TAU};
+use std::{
+    f32::consts::{PI, TAU},
+    sync::Arc,
+};
 
 pub const HP: i32 = 100;
+/// Of a throw.
+const SLAM: i32 = 20;
 /// Room that is left between two bodies, and how far they make way in a tick.
 const ROOM: f32 = 0.03;
 const YIELD: f32 = 0.12;
@@ -134,6 +141,23 @@ fn around(a: f32) -> f32 {
     (a + PI).rem_euclid(TAU) - PI
 }
 
+/// A left hook lands on the right side of who faces it.
+fn side(s: &Strike) -> usize {
+    if s.hook { 2 - s.limb % 2 } else { 0 }
+}
+/// `combo`: hits taken in a row, with this one.
+fn damage(s: &Strike, counter: bool, combo: u32, secret: bool) -> i32 {
+    s.damage() * if counter { 13 } else { 10 } * (12 - 2 * combo.min(4) as i32) / 100 * if secret { 2 } else { 1 }
+}
+/// The ticks of a motion that are played.
+fn lasts(act: Act, motion: &Motion) -> u32 {
+    motion.ticks.min(match act {
+        Act::Block => 30,
+        Act::Hurt if motion.ticks < 60 => 40,
+        _ => u32::MAX,
+    })
+}
+
 impl Player {
     fn new(at: Vec2, turn: f32, stand: &Motion, team: usize) -> Self {
         let base = at - turned(stand.root(0), turn);
@@ -204,6 +228,13 @@ impl Player {
         (self.struck, self.secret) = (false, false);
         self.serial += 1;
     }
+    fn read(&mut self, pad: u16) {
+        let new = pad & !self.held & 15;
+        self.press =
+            if new != 0 { Some((new, pad, 0)) } else { self.press.map(|(b, h, n)| (b, h, n + 1)).filter(|x| x.2 < 12) };
+        self.held = pad;
+        self.trail = (self.trail - 1).max(self.hp);
+    }
     /// Turns on the spot.
     fn face(&mut self, turn: f32, most: f32) {
         let at = self.pos();
@@ -231,9 +262,42 @@ impl Player {
     }
 }
 
+/// Nearest place where a fighter can stand: inside of the first outline and outside of the others.
+pub fn keep(walls: &[Vec<[f32; 2]>], mut p: Vec2) -> Vec2 {
+    const ROOM: f32 = 0.35;
+    for (i, shape) in walls.iter().enumerate().rev() {
+        let (mut near, mut inside) = (Vec2::splat(1e9), false);
+        for (k, a) in shape.iter().enumerate() {
+            let (a, b) = (Vec2::from(*a), Vec2::from(shape[(k + 1) % shape.len()]));
+            let along = b - a;
+            let q = a + along * ((p - a).dot(along) / along.length_squared().max(1e-9)).clamp(0., 1.);
+            if q.distance_squared(p) < near.distance_squared(p) {
+                near = q;
+            }
+            if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * along.x / along.y {
+                inside = !inside;
+            }
+        }
+        let right = inside == (i == 0);
+        if !right || near.distance(p) < ROOM {
+            let out = (p - near).normalize_or(-near.normalize_or(Vec2::X));
+            p = near + if right { out } else { -out } * ROOM;
+        }
+    }
+    p
+}
+
+/// Where a round starts: the middle, or a place beside it with nothing in it.
+pub fn middle(walls: &[Vec<[f32; 2]>]) -> Vec2 {
+    let places = [[0., 0.], [0., 2.8], [0., -2.8], [2.8, 0.], [-2.8, 0.]].map(Vec2::from);
+    let clear = |c: &Vec2| [-1.1, 0., 1.1].iter().all(|x| keep(walls, *c + Vec2::X * *x) == *c + Vec2::X * *x);
+    places.into_iter().find(clear).unwrap_or_default()
+}
+
+#[derive(Clone)]
 pub struct Fight {
     pub players: Vec<Player>,
-    pub kits: Vec<Kit>,
+    pub kits: Vec<Arc<Kit>>,
     pub rules: Rules,
     /// The screen's right on the floor.
     pub right: Vec2,
@@ -255,7 +319,7 @@ pub struct Fight {
 }
 
 impl Fight {
-    pub fn new(rules: Rules, kits: Vec<Kit>, walls: Vec<Vec<[f32; 2]>>) -> Self {
+    pub fn new(rules: Rules, kits: Vec<Arc<Kit>>, walls: Vec<Vec<[f32; 2]>>) -> Self {
         let team = |i: usize| if rules.mode == Mode::Teams { i / 2 } else { i };
         let players: Vec<_> =
             kits.iter().enumerate().map(|(i, k)| Player::new(Vec2::ZERO, 0., &k.stand, team(i))).collect();
@@ -276,10 +340,7 @@ impl Fight {
             since: 0,
             stop: 0,
         };
-        // The middle, or a place beside it with nothing in it.
-        let places = [[0., 0.], [0., 2.8], [0., -2.8], [2.8, 0.], [-2.8, 0.]].map(Vec2::from);
-        let clear = |c: &Vec2| [-1.1, 0., 1.1].iter().all(|x| f.keep(*c + Vec2::X * *x) == *c + Vec2::X * *x);
-        f.centre = places.into_iter().find(clear).unwrap_or_default();
+        f.centre = middle(&f.walls);
         f.start();
         for (p, kit) in f.players.iter_mut().zip(&f.kits).filter(|_| !rules.practice) {
             // The walk-on ends where the fight starts.
@@ -355,47 +416,17 @@ impl Fight {
         })
     }
 
-    /// Nearest place where a fighter can stand.
-    fn keep(&self, mut p: Vec2) -> Vec2 {
-        const ROOM: f32 = 0.35;
-        for (i, shape) in self.walls.iter().enumerate().rev() {
-            let (mut near, mut inside) = (Vec2::splat(1e9), false);
-            for (k, a) in shape.iter().enumerate() {
-                let (a, b) = (Vec2::from(*a), Vec2::from(shape[(k + 1) % shape.len()]));
-                let along = b - a;
-                let q = a + along * ((p - a).dot(along) / along.length_squared().max(1e-9)).clamp(0., 1.);
-                if q.distance_squared(p) < near.distance_squared(p) {
-                    near = q;
-                }
-                if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * along.x / along.y {
-                    inside = !inside;
-                }
-            }
-            let right = inside == (i == 0);
-            if !right || near.distance(p) < ROOM {
-                let out = (p - near).normalize_or(-near.normalize_or(Vec2::X));
-                p = near + if right { out } else { -out } * ROOM;
-            }
-        }
-        p
+    fn keep(&self, p: Vec2) -> Vec2 {
+        keep(&self.walls, p)
     }
 
+    fn fade(&mut self) {
+        self.impact = self.impact.map(|i| Impact { age: i.age + 1, ..i }).filter(|i| i.age < 16);
+    }
     pub fn tick(&mut self, pads: [u16; 4]) {
         self.ticks += 1;
-        if let Some(hit) = &mut self.impact {
-            hit.age += 1;
-        }
-        self.impact = self.impact.filter(|i| i.age < 16);
-        for (p, pad) in self.players.iter_mut().zip(pads) {
-            let new = pad & !p.held & 15;
-            p.press = if new != 0 {
-                Some((new, pad, 0))
-            } else {
-                p.press.map(|(b, h, n)| (b, h, n + 1)).filter(|x| x.2 < 12)
-            };
-            p.held = pad;
-            p.trail = (p.trail - 1).max(p.hp);
-        }
+        self.fade();
+        self.players.iter_mut().zip(pads).for_each(|(p, pad)| p.read(pad));
         if self.stop > 0 {
             self.stop -= 1;
             // Held in the blow, but not inside each other.
@@ -439,7 +470,7 @@ impl Fight {
                 }
             }
         }
-        self.advance();
+        (0..self.players.len()).for_each(|i| self.advance(i));
         if self.phase == Phase::Fight {
             self.contacts();
             if self.alive() < 2 || self.time == 0 && self.rules.seconds > 0 && !self.rules.practice {
@@ -529,47 +560,40 @@ impl Fight {
         }
     }
 
-    /// Moves everyone's motion on a tick, and to the next where it ends.
-    fn advance(&mut self) {
-        for i in 0..self.players.len() {
-            let turn = self.foe_way(i);
-            let (p, kit) = (&mut self.players[i], &self.kits[i]);
-            p.tick += 1;
-            p.from = p.from.filter(|_| p.mix() < 1.);
-            if p.act == Act::Throw(false) && p.tick == p.motion.ticks * 3 / 5 {
-                p.hp = (p.hp - 20).max(if self.phase == Phase::Fight { 0 } else { p.hp.min(1) });
-                p.hurt[1] += 20;
-                self.events.push(Event::Slam(i));
+    /// Moves a motion on a tick, and to the next where it ends.
+    fn advance(&mut self, i: usize) {
+        let turn = self.foe_way(i);
+        let (p, kit) = (&mut self.players[i], &self.kits[i]);
+        p.tick += 1;
+        p.from = p.from.filter(|_| p.mix() < 1.);
+        if p.act == Act::Throw(false) && p.tick == p.motion.ticks * 3 / 5 {
+            p.hp = (p.hp - SLAM).max(if self.phase == Phase::Fight { 0 } else { p.hp.min(1) });
+            p.hurt[1] += SLAM;
+            self.events.push(Event::Slam(i));
+        }
+        let rise = p.hp > 0 && matches!(p.act, Act::Down(_)) && (p.press.is_some() && p.tick > 14 || p.tick > 45);
+        if p.tick < lasts(p.act, &p.motion) && !rise {
+            return;
+        }
+        match (p.act, p.motion.lying) {
+            (Act::Stand | Act::Walk(_) | Act::Guard(_), _) => {
+                p.base = p.pos() - turned(p.motion.root(0), p.turn);
+                p.tick = 0;
             }
-            let end = match p.act {
-                Act::Block => 30,
-                Act::Hurt if p.motion.ticks < 60 => 40,
-                _ => u32::MAX,
-            };
-            let rise = p.hp > 0 && matches!(p.act, Act::Down(_)) && (p.press.is_some() && p.tick > 14 || p.tick > 45);
-            if p.tick < p.motion.ticks.min(end) && !rise {
-                continue;
+            (Act::Fall | Act::Throw(false), Some(l)) => {
+                p.go(Act::Down(l.back), &kit.down[usize::from(!l.back)], p.turn + l.turn);
             }
-            match (p.act, p.motion.lying) {
-                (Act::Stand | Act::Walk(_) | Act::Guard(_), _) => {
-                    p.base = p.pos() - turned(p.motion.root(0), p.turn);
-                    p.tick = 0;
-                }
-                (Act::Fall | Act::Throw(false), Some(l)) => {
-                    p.go(Act::Down(l.back), &kit.down[usize::from(!l.back)], p.turn + l.turn);
-                }
-                (Act::Down(back), _) if rise => {
-                    p.go(Act::Rise(back), &kit.rise[usize::from(!back)], p.turn);
-                    p.press = None;
-                }
-                (Act::Down(_), _) => p.tick = p.tick.min(p.motion.ticks),
-                (Act::Pose, _) if matches!(self.phase, Phase::Over(_)) => p.tick = p.motion.ticks,
-                _ => {
-                    // The side a clip ends on may be the other one: a thrower faces their victim again.
-                    let turn = if matches!(p.act, Act::Rise(_) | Act::Throw(_)) { turn } else { p.turn };
-                    p.go(Act::Stand, &kit.stand, turn);
-                    (p.combo, p.chain) = (0, 0);
-                }
+            (Act::Down(back), _) if rise => {
+                p.go(Act::Rise(back), &kit.rise[usize::from(!back)], p.turn);
+                p.press = None;
+            }
+            (Act::Down(_), _) => p.tick = p.tick.min(p.motion.ticks),
+            (Act::Pose, _) if matches!(self.phase, Phase::Over(_)) => p.tick = p.motion.ticks,
+            _ => {
+                // The side a clip ends on may be the other one: a thrower faces their victim again.
+                let turn = if matches!(p.act, Act::Rise(_) | Act::Throw(_)) { turn } else { p.turn };
+                p.go(Act::Stand, &kit.stand, turn);
+                (p.combo, p.chain) = (0, 0);
             }
         }
     }
@@ -609,8 +633,7 @@ impl Fight {
             let foe = &mut self.players[j];
             let level = s.level();
             let n = LEVELS.iter().position(|l| *l == level).unwrap_or(0);
-            // A left hook lands on the right side of who faces it.
-            let side = if s.hook { 2 - s.limb % 2 } else { 0 };
+            let side = side(&s);
             let low = foe.held & DOWN != 0;
             let blocked = (foe.free() || foe.act == Act::Block)
                 && foe.held & back != 0
@@ -628,8 +651,7 @@ impl Fight {
             }
             let counter = foe.act == Act::Strike;
             foe.combo += 1;
-            let damage = s.damage() * if counter { 13 } else { 10 } * (12 - 2 * foe.combo.min(4) as i32) / 100;
-            let damage = damage * if secret { 2 } else { 1 };
+            let damage = damage(&s, counter, foe.combo, secret);
             foe.hurt[[0, 1, 3][n]] += damage;
             foe.power = (foe.power + damage as u32).min(3 * LEVEL);
             foe.hp = (foe.hp - damage).max(0);
@@ -647,19 +669,23 @@ impl Fight {
             }
             self.stop = if heavy { 8 } else { 5 };
         }
-        // Both punches, soon enough, break a throw.
-        for i in all {
-            let p = &self.players[i];
-            if p.act == Act::Throw(false) && p.tick < 15 && p.press.is_some_and(|(_, pad, _)| pad & THROW == THROW) {
-                for (me, other) in [(i, p.pair), (p.pair, i)] {
-                    let (p, kit) = (&mut self.players[me], &self.kits[me]);
-                    p.press = None;
-                    p.go(Act::Block, &kit.block[0][0], p.turn);
-                    p.turn = towards(at[other] - at[me]);
-                }
-                self.events.push(Event::Block);
-            }
+        all.for_each(|i| self.wrest(i));
+    }
+
+    /// Both punches, soon enough, break a throw.
+    fn wrest(&mut self, i: usize) {
+        let p = &self.players[i];
+        if p.act != Act::Throw(false) || p.tick >= 15 || p.press.is_none_or(|(_, pad, _)| pad & THROW != THROW) {
+            return;
         }
+        let (other, at) = (p.pair, [p.pos(), self.players[p.pair].pos()]);
+        for (me, way) in [(i, at[1] - at[0]), (other, at[0] - at[1])] {
+            let (p, kit) = (&mut self.players[me], &self.kits[me]);
+            p.press = None;
+            p.go(Act::Block, &kit.block[0][0], p.turn);
+            p.turn = towards(way);
+        }
+        self.events.push(Event::Block);
     }
 
     fn grab(&mut self, i: usize, j: usize, turn: f32) {

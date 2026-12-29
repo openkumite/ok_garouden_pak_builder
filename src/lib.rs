@@ -2,9 +2,9 @@
 mod portrait;
 
 use anyhow::{Context, Result, ensure};
-use ok_converter_common::io::Vfs;
 use ok_converter_common::psx::{Pcm, flac};
-use ok_garouden_converter::{Garouden as Disc, audio, scenes, tables};
+use ok_converter_common::{disc::Disc, io::Vfs};
+use ok_garouden_converter::{Garouden as Files, audio, scenes, tables};
 use ok_pak_common::builder::{Game, Input, InputKind, Job, Out, Pak, PakBuilder, Part, Renamed, Sources};
 use serde_json::{Value, json};
 
@@ -75,78 +75,85 @@ impl PakBuilder for Garouden {
         ensure!(game == GAME.id, "no game {game}");
         job.go()?;
         let image = job.disc(from, game)?;
-        let Disc { res, streams, .. } = Disc::open(&image)?;
         let music = !from.get(game).is_some_and(|s| s.skip.iter().any(|p| p == MUSIC));
-        // The converter writes from several threads. Pak::take puts its files in order.
         let work = job.folder(game);
-        let files = Renamed { to: &work, name: &wanted };
-        let step = |text: &str| {
-            (job.log)(&format!("[garouden] {text}"));
-            job.go()
-        };
-        step("Fighters")?;
-        let names = tables::fighter_names(&res, &audio::stream_names(&streams.get(0)));
-        let fighters = scenes::fighters(&res, &files, &names)?;
-        ensure!(fighters.len() == FIGHTERS, "Incomplete fighters");
-        step("Arenas")?;
-        let arenas = scenes::arenas(&res, &files)?;
-        ensure!(arenas.as_array().is_some_and(|a| a.len() == ARENAS), "Incomplete arenas");
-        step("Pictures")?;
-        let images = scenes::images(&res, &files, PICTURES)?;
-        let screens = scenes::others(&res, &files)?;
-        let screens: Vec<&str> =
-            screens.iter().filter_map(|s| s["file"].as_str()).filter(|f| wanted(f).is_some()).collect();
-        ensure!(screens.len() == SCREENS.len(), "Incomplete menus");
-        tables::effects(&res, &files)?;
-        step("Sound")?;
-        audio::banks(&res, &files)?;
-        let mut songs = vec![];
-        if music {
-            step("Music")?;
-            let song = |name: &str, pcm: &[Vec<i16>]| {
-                job.go()?;
-                let file = format!("music/{name}.flac");
-                if played(name) {
-                    let [left, right] = pcm else { anyhow::bail!("{name} is not stereo") };
-                    let samples = left.iter().zip(right).flat_map(|(l, r)| [*l, *r]).collect();
-                    files.write(&file, &flac(&Pcm { rate: audio::RATE, channels: 2, samples })?)?;
-                }
-                Ok(file)
-            };
-            let list = audio::streams(&streams, &files, &song)?.0;
-            songs = list.as_array().context("no music")?.iter().map(|m| m["file"].clone()).collect();
-            songs.retain(|f| f.as_str().and_then(|f| f.strip_prefix("music/")).is_some_and(played));
-        }
-        let pictures: Vec<&Value> = images.as_array().context("no pictures")?.iter().map(|i| &i["file"]).collect();
-        let pictures: Vec<_> = pictures.into_iter().filter(|f| f.as_str().and_then(wanted).is_some()).collect();
-        step("Portraits")?;
-        let mut pictures: Vec<Value> = pictures.into_iter().cloned().collect();
-        for f in fighters.iter().filter_map(Value::as_object) {
-            let text = |key: &str| f.get(key).and_then(Value::as_str).context("broken fighter");
-            let who = text("id")?.trim_start_matches('c');
-            if pictures.iter().filter_map(Value::as_str).any(|p| p.contains(&format!("_Lp1_{who}_"))) {
-                continue;
-            }
-            job.go()?;
-            let costumes = f.get("costumes").and_then(Value::as_array).context("no costumes")?;
-            let costumes: Vec<&str> = costumes.iter().filter_map(Value::as_str).collect();
-            for (costume, png) in costumes.iter().zip(portrait::draw(&work.read(text("file")?)?, &costumes)?) {
-                // "costume 1 2P"
-                let [_, number, player] = costume.split(' ').collect::<Vec<_>>()[..] else {
-                    anyhow::bail!("an unknown costume {costume}")
-                };
-                let file = format!("{PORTRAITS}own_Lp{}_{who}_{number}.png", player.trim_end_matches('P'));
-                files.write(&file, &png)?;
-                pictures.push(file.into());
-            }
-        }
-        let index = json!({"format": 3, "fighters": fighters, "arenas": arenas, "pictures": pictures, "screens": screens, "music": songs});
-        files.write("index.json", index.to_string().as_bytes())?;
-        step("Writing the pak")?;
+        convert(&image, job, &work, &|path| music || !path.starts_with("music/"))?;
+        (job.log)("[garouden] Writing the pak");
         let pak = Pak::new(&GAME, LOGIC, job, out)?;
         pak.take(&work)?;
         pak.finish()
     }
+}
+
+/// Everything of the disc the game reads, into `made`, which reads back what it has. Another pak that has these fighters
+/// keeps only what it wants, and is asked for `music/` before the songs.
+pub fn convert(image: &Disc, job: &Job, made: &dyn Vfs, keep: &(dyn Fn(&str) -> bool + Sync)) -> Result<()> {
+    let Files { res, streams, .. } = Files::open(image)?;
+    let name = |path: &str| wanted(path).filter(|name| keep(name));
+    let files = Renamed { to: made, name: &name };
+    let step = |text: &str| {
+        (job.log)(&format!("[garouden] {text}"));
+        job.go()
+    };
+    step("Fighters")?;
+    let names = tables::fighter_names(&res, &audio::stream_names(&streams.get(0)));
+    let fighters = scenes::fighters(&res, &files, &names)?;
+    ensure!(fighters.len() == FIGHTERS, "Incomplete fighters");
+    step("Arenas")?;
+    let arenas = scenes::arenas(&res, &files)?;
+    ensure!(arenas.as_array().is_some_and(|a| a.len() == ARENAS), "Incomplete arenas");
+    step("Pictures")?;
+    let images = scenes::images(&res, &files, PICTURES)?;
+    let screens = scenes::others(&res, &files)?;
+    let screens: Vec<&str> =
+        screens.iter().filter_map(|s| s["file"].as_str()).filter(|f| wanted(f).is_some()).collect();
+    ensure!(screens.len() == SCREENS.len(), "Incomplete menus");
+    tables::effects(&res, &files)?;
+    step("Sound")?;
+    audio::banks(&res, &files)?;
+    let mut songs = vec![];
+    if keep("music/") {
+        step("Music")?;
+        let song = |name: &str, pcm: &[Vec<i16>]| {
+            job.go()?;
+            let file = format!("music/{name}.flac");
+            if played(name) && keep(&file) {
+                let [left, right] = pcm else { anyhow::bail!("{name} is not stereo") };
+                let samples = left.iter().zip(right).flat_map(|(l, r)| [*l, *r]).collect();
+                files.write(&file, &flac(&Pcm { rate: audio::RATE, channels: 2, samples })?)?;
+            }
+            Ok(file)
+        };
+        let list = audio::streams(&streams, &files, &song)?.0;
+        songs = list.as_array().context("no music")?.iter().map(|m| m["file"].clone()).collect();
+        songs.retain(|f| f.as_str().and_then(|f| f.strip_prefix("music/").filter(|_| keep(f))).is_some_and(played));
+    }
+    let pictures: Vec<&Value> = images.as_array().context("no pictures")?.iter().map(|i| &i["file"]).collect();
+    let pictures: Vec<_> = pictures.into_iter().filter(|f| f.as_str().and_then(name).is_some()).collect();
+    step("Portraits")?;
+    let mut pictures: Vec<Value> = pictures.into_iter().cloned().collect();
+    for f in fighters.iter().filter_map(Value::as_object) {
+        let text = |key: &str| f.get(key).and_then(Value::as_str).context("broken fighter");
+        let who = text("id")?.trim_start_matches('c');
+        if pictures.iter().filter_map(Value::as_str).any(|p| p.contains(&format!("_Lp1_{who}_"))) {
+            continue;
+        }
+        job.go()?;
+        let costumes = f.get("costumes").and_then(Value::as_array).context("no costumes")?;
+        let costumes: Vec<&str> = costumes.iter().filter_map(Value::as_str).collect();
+        for (costume, png) in costumes.iter().zip(portrait::draw(&made.read(text("file")?)?, &costumes)?) {
+            // "costume 1 2P"
+            let [_, number, player] = costume.split(' ').collect::<Vec<_>>()[..] else {
+                anyhow::bail!("an unknown costume {costume}")
+            };
+            let file = format!("{PORTRAITS}own_Lp{}_{who}_{number}.png", player.trim_end_matches('P'));
+            files.write(&file, &png)?;
+            pictures.push(file.into());
+        }
+    }
+    let index = json!({"format": 3, "fighters": fighters, "arenas": arenas, "pictures": pictures, "screens": screens, "music": songs});
+    files.write("index.json", index.to_string().as_bytes())?;
+    Ok(())
 }
 
 #[cfg(test)]

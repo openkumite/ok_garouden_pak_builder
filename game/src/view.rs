@@ -3,28 +3,14 @@ use crate::{
     Arena, Fighter,
     fight::{Act, Fight, Mode, Phase, Player},
     model::Model,
+    pose::{self, Last},
 };
 use anyhow::{Context, Result, ensure};
-use glam::{Mat4, Quat, Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use kumite_sdk::scene::{self, Filter, Light, Scene, Shadow, Vertex};
 
 const SPARK: u32 = 9000; // its two textures, past the models' numbers
 const TAN: f32 = 0.31; // of half the camera's angle
-
-const NECK: f32 = 1.3; // the head turns this far from the chest
-const BEHIND: f32 = 2.2; // and does not follow who is farther round
-
-/// A fighter's nodes as last shown, blended into the next motion.
-#[derive(Default)]
-struct Last {
-    serial: u32,
-    from: Vec<Mat4>,
-    /// Before the head turns to the opponent.
-    shown: Vec<Mat4>,
-    /// Where the head looks, and how much of the way it has turned there.
-    aim: Vec3,
-    watch: f32,
-}
 
 #[derive(Default)]
 pub struct View {
@@ -40,22 +26,6 @@ pub struct View {
     pub off: Vec<Option<[f32; 2]>>,
     #[cfg(test)]
     pub bodies: Vec<crate::body::Pose>,
-}
-
-/// Turns the neck and the head by a share of the way to this direction, as far as they go from the chest.
-fn watch(m: &Model, world: &mut [Mat4], aim: Vec3, share: f32) -> Result<()> {
-    let [chest, neck, head] = [m.node("BB_MUNE")?, m.node("BB_KUBI")?, m.node("BB_ATAMA")?];
-    let ahead = |world: &[Mat4], node: usize| world[node].z_axis.truncate().normalize_or(Vec3::Z);
-    let body = ahead(world, chest);
-    let far = body.angle_between(aim);
-    let aim =
-        if far > NECK { Quat::IDENTITY.slerp(Quat::from_rotation_arc(body, aim), NECK / far) * body } else { aim };
-    let turn = Quat::IDENTITY.slerp(Quat::from_rotation_arc(ahead(world, head), aim), share);
-    let to = turn * ahead(world, head);
-    m.turn(world, neck, Quat::IDENTITY.slerp(turn, 0.4));
-    let rest = Quat::from_rotation_arc(ahead(world, head), to);
-    m.turn(world, head, rest);
-    Ok(())
 }
 
 fn on(p: Vec2, y: f32) -> Vec3 {
@@ -90,43 +60,15 @@ impl View {
 
     fn fighter(&mut self, i: usize, p: &Player, foe: Vec3) -> Result<()> {
         let m = self.fighters[i].as_mut().context("no fighter")?;
-        let place = Mat4::from_translation(on(p.base, 0.)) * Mat4::from_rotation_y(p.turn);
-        let mut world = m.world(place, &[(p.motion.clip, p.tick as f32 / 60.)])?;
+        let nodes = pose::watchers(m)?;
+        m.secs(p.motion.clip)?; // read it, if it is new
         let last = &mut self.last[i];
-        if last.serial != p.serial {
-            last.serial = p.serial;
-            last.from = std::mem::take(&mut last.shown);
-        }
-        let mix = p.mix();
-        if mix >= 1. {
-            last.from.clear(); // or a motion that starts over would come from there again
-        } else if last.from.len() == world.len() {
-            let pushed = Mat4::from_translation(on(p.pushed, 0.));
-            let from: Vec<Mat4> = last.from.iter().map(|w| pushed * *w).collect();
-            world = m.blend(&from, &world, mix);
-        }
-        let first = last.shown.is_empty() && last.from.is_empty();
-        last.shown.clone_from(&world);
-        let from = world[m.node("BB_ATAMA")?].w_axis.truncate();
-        let chest = world[m.node("BB_MUNE")?].z_axis.truncate();
-        // The chin stays a little down.
-        let aim = ((foe - from).normalize_or(chest) - Vec3::Y * 0.1).normalize_or(Vec3::Z);
-        let ready = matches!(
-            p.act,
-            Act::Stand | Act::Walk(_) | Act::Guard(_) | Act::Block | Act::Strike | Act::Reach | Act::Rise(_)
-        );
-        let sees = p.hp > 0 && ready && chest.angle_between(aim) < BEHIND;
-        let ease = if first { 1. } else { 0.25 };
-        last.aim = last.aim.lerp(aim, ease).normalize_or(aim);
-        last.watch += (f32::from(u8::from(sees)) - last.watch) * ease;
-        #[cfg(test)]
-        let own = world[m.node("BB_ATAMA")?].z_axis.truncate().angle_between(aim);
-        watch(m, &mut world, last.aim, last.watch)?;
+        let world = last.next(&m.bones, nodes, p, foe);
         #[cfg(test)]
         {
-            let now = world[m.node("BB_ATAMA")?].z_axis.truncate().angle_between(aim);
+            let far = |w: &[Mat4]| w[nodes[2]].z_axis.truncate().angle_between(last.wants);
             self.bodies.push(crate::body::Joints::new(m)?.pose(&world));
-            self.off.push(sees.then_some([now, own]));
+            self.off.push(last.sees.then(|| [far(&world), far(&last.shown)]));
         }
         m.show(&world)?;
         Ok(())

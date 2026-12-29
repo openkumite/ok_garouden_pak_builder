@@ -5,6 +5,7 @@ use crate::{
 };
 use kumite_sdk::button::{DOWN, LEFT, RIGHT, UP};
 
+#[derive(Clone)]
 pub struct Cpu {
     seed: u32,
     hold: u16,

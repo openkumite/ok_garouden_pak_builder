@@ -55,7 +55,7 @@ fn kit() -> Kit {
 /// Of so many fighters in a room of these walls.
 fn fight(mode: Mode, count: usize, walls: Vec<Vec<[f32; 2]>>, practice: bool) -> Fight {
     let rules = Rules { mode, goal: 2, seconds: 60, practice };
-    Fight::new(rules, (0..count).map(|_| kit()).collect(), walls)
+    Fight::new(rules, (0..count).map(|_| kit().into()).collect(), walls)
 }
 fn duel(walls: Vec<Vec<[f32; 2]>>, practice: bool) -> Fight {
     fight(Mode::Duel, 2, walls, practice)
@@ -297,7 +297,7 @@ fn fighters(share: usize) {
         assert!(punches.iter().any(|c| *c != punches[0]), "{name} has one punch");
         // On the way from standing to lying no bone shrinks, and nobody lies in the floor.
         let [up, down] = [&kit.stand, &kit.down[0]].map(|k| m.world(glam::Mat4::IDENTITY, &[(k.clip, 0.)]).unwrap());
-        for (w, whole) in m.blend(&up, &down, 0.5).iter().zip(&up) {
+        for (w, whole) in m.bones.blend(&up, &down, 0.5).iter().zip(&up) {
             assert!(w.determinant() > whole.determinant() * 0.95, "{name} shrinks");
         }
         LOW.set(9.);

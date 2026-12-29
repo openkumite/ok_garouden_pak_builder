@@ -23,7 +23,7 @@ const JOINTS: [&str; 16] = [
     "BB_ASHI3_R",
 ];
 /// Four of the trunk, two of each arm, two of each leg.
-const LIMBS: [(usize, usize); 12] =
+pub const LIMBS: [(usize, usize); 12] =
     [(0, 1), (1, 2), (2, 3), (4, 7), (4, 5), (5, 6), (7, 8), (8, 9), (10, 11), (11, 12), (13, 14), (14, 15)];
 const TRUNK: u16 = 0xf;
 const ARMS: u16 = 0xf0;
