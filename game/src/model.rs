@@ -28,23 +28,29 @@ struct Part {
     points: Vec<Vertex>,
     joints: Vec<[(usize, f32); 4]>,
     posed: Vec<Vertex>,
+    texture: u32,
+    surface: Surface,
+    /// An arena's thing of its own, shown or hidden as one, and a ring's rope, too thin to hide anyone.
+    thing: bool,
+    rope: bool,
+    /// Its triangles, and those of them that are shown.
+    faces: Vec<[u32; 3]>,
+    shown: Vec<[u32; 3]>,
 }
 
 /// Its nodes, clips and what it shows. The clips are read as they are first used: a fighter has about 500.
 pub struct Model {
     pub file: String,
-    glb: Gltf,
-    blob: Vec<u8>,
+    pub glb: Gltf,
+    pub blob: Vec<u8>,
     rest: Vec<Local>,
     order: Vec<(usize, Option<usize>)>,
-    skins: Vec<Vec<(usize, Mat4)>>,
+    pub skins: Vec<Vec<(usize, Mat4)>>,
     /// Clip names in the file's order, `own/` before `common/`.
     pub names: Vec<String>,
     clips: HashMap<usize, (Clip, f32)>,
     materials: Vec<u32>,
     parts: Vec<Part>,
-    /// An arena's triangles, for what hides the fighters.
-    solid: Vec<[Vec3; 3]>,
 }
 
 impl Drop for Model {
@@ -58,11 +64,20 @@ impl Drop for Model {
     }
 }
 
+const SOLE: f32 = 0.012; // feet stand this deep in the floor
+const LOW: f32 = 0.6; // a thing this high hides no one
 const SLOT: u32 = 1000; // mesh and texture numbers of one model
 
 impl Model {
     /// `costume`: the fighter's mesh node to show, or an arena.
     pub fn load(file: &str, slot: u32, costume: Option<&str>) -> Result<Self> {
+        let mut m = Self::bones(file, costume)?;
+        m.surfaces(slot * SLOT, costume)?;
+        ensure!(!m.parts.is_empty(), "{file} has nothing to show");
+        Ok(m)
+    }
+    /// Its nodes and clips alone.
+    pub fn bones(file: &str, costume: Option<&str>) -> Result<Self> {
         let glb = Gltf::from_slice(&crate::read(file)?).with_context(|| file.to_owned())?;
         let mut m = Self {
             file: format!("{file}{}", costume.unwrap_or_default()),
@@ -74,12 +89,9 @@ impl Model {
             clips: HashMap::new(),
             materials: vec![],
             parts: vec![],
-            solid: vec![],
             glb,
         };
         m.skeleton()?;
-        m.surfaces(slot * SLOT, costume)?;
-        ensure!(!m.parts.is_empty(), "{file} has nothing to show");
         Ok(m)
     }
 
@@ -106,13 +118,24 @@ impl Model {
         Ok(())
     }
 
+    /// A material's picture in the file, or plain white.
+    pub fn picture(&self, picture: Option<gltf::Image>) -> Result<image::RgbaImage> {
+        match picture.map(|p| p.source()) {
+            Some(gltf::image::Source::View { view, .. }) => {
+                crate::png(self.blob.get(view.offset()..view.offset() + view.length()).context("texture range")?)
+            }
+            _ => Ok(image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]))),
+        }
+    }
+
     fn surfaces(&mut self, base: u32, costume: Option<&str>) -> Result<()> {
         // shortcut: people standing around hold the first pose of their idle clip, until arenas move.
         let around = self.names.iter().enumerate().filter(|(_, n)| n.contains("_men_m") || n.contains("_lad_m"));
         let around: Vec<_> = around.filter(|(_, n)| !n.contains("_r")).map(|(i, _)| (i, 0.)).collect();
         let world = self.world(Mat4::IDENTITY, if costume.is_none() { &around } else { &[] })?;
         let mut textures = HashMap::new();
-        for node in self.glb.nodes() {
+        let broken = if costume.is_none() { self.broken() } else { vec![] };
+        for node in self.glb.nodes().filter(|n| !broken.contains(&n.index())) {
             let Some(mesh) = node.mesh().filter(|_| costume.is_none_or(|c| node.name() == Some(c))) else { continue };
             for prim in mesh.primitives() {
                 let read = prim.reader(|_| Some(&self.blob));
@@ -121,12 +144,7 @@ impl Model {
                 let key = picture.as_ref().map(|p| p.index());
                 if !textures.contains_key(&key) {
                     let id = base + textures.len() as u32;
-                    let png = match picture.map(|p| p.source()) {
-                        Some(gltf::image::Source::View { view, .. }) => crate::png(
-                            self.blob.get(view.offset()..view.offset() + view.length()).context("texture range")?,
-                        )?,
-                        _ => image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4])),
-                    };
+                    let png = self.picture(picture)?;
                     ensure!(scene::material(id, [png.width(), png.height()], Filter::Smooth, &png), "texture refused");
                     self.materials.push(id);
                     textures.insert(key, id);
@@ -168,12 +186,24 @@ impl Model {
                     );
                 }
                 let indices: Vec<u32> = read.read_indices().context("no triangles")?.into_u32().collect();
+                let mut faces = indices.as_chunks::<3>().0.to_vec();
+                ensure!(faces.as_flattened().iter().all(|i| (*i as usize) < points.len()), "broken triangles");
+                if node.name().is_some_and(|n| n.ends_with("SB_dummy")) {
+                    // A black box around one gym: it hides the town outside its windows.
+                    faces.retain(|f| f.iter().any(|i| points[*i as usize].color[..3] != [0.; 3]));
+                }
                 let mut part = Part {
                     mesh: base + self.parts.len() as u32,
                     skin: node.skin().map_or(0, |s| s.index()),
                     posed: points.clone(),
                     points,
                     joints,
+                    texture: textures[&key],
+                    surface,
+                    thing: node.name().is_some_and(|n| !n.starts_with("arena") && !n.contains("FOUT")),
+                    rope: node.name().is_some_and(|n| n.starts_with("sb_rp")),
+                    shown: faces.clone(),
+                    faces,
                 };
                 if part.joints.is_empty() {
                     for v in &mut part.posed {
@@ -182,33 +212,56 @@ impl Model {
                 } else {
                     part.pose(&self.skins, &world);
                 }
-                let moves = costume.is_some();
-                ensure!(scene::mesh(part.mesh, textures[&key], surface, moves, &part.posed, &indices), "mesh refused");
-                if costume.is_none() {
-                    let at = |i: u32| part.posed.get(i as usize).map_or(Vec3::ZERO, |v| v.pos.into());
-                    self.solid.extend(indices.as_chunks::<3>().0.iter().map(|t| t.map(at)));
-                }
+                ensure!(part.send(), "mesh refused");
                 self.parts.push(part);
             }
         }
         Ok(())
     }
 
-    pub fn meshes(&self) -> impl Iterator<Item = u32> + '_ {
-        self.parts.iter().map(|p| p.mesh)
+    /// The nodes of an arena's objects in pieces: beside each stands the whole one, its name with "obj" or no number.
+    fn broken(&self) -> Vec<usize> {
+        let named: Vec<(usize, &str, &str)> = (self.glb.nodes().filter(|n| n.mesh().is_some()))
+            .filter_map(|n| n.name()?.split_once(".xsi").map(|(file, part)| (n.index(), file, part)))
+            .collect();
+        let piece = |&(_, file, part): &(usize, &str, &str)| {
+            let whole = part.trim_end_matches(|c: char| c.is_ascii_digit());
+            let beside = |o: &(usize, &str, &str)| o.1 == file && (o.2.contains("obj") || o.2 == whole);
+            // Falling petals have a whole one too, and are not broken.
+            whole != part && !part.contains("obj") && !file.contains("hanabira") && named.iter().any(beside)
+        };
+        named.iter().filter(|n| piece(n)).map(|n| n.0).collect()
     }
 
-    /// How much of the way from here to there is free, 0 to 1.
-    pub fn free(&self, from: Vec3, to: Vec3) -> f32 {
-        let way = to - from;
-        let hits = self.solid.iter().filter_map(|[a, b, c]| {
-            let (u, v, s) = (b - a, c - a, from - a);
-            let (p, q) = (way.cross(v), s.cross(u));
-            let turn = 1. / u.dot(p);
-            let (x, y, t) = (s.dot(p) * turn, way.dot(q) * turn, v.dot(q) * turn);
-            (x >= 0. && y >= 0. && x + y <= 1. && t > 0.).then_some(t)
-        });
-        hits.fold(1., f32::min)
+    pub fn meshes(&self) -> impl Iterator<Item = u32> + '_ {
+        self.parts.iter().filter(|p| !p.shown.is_empty()).map(|p| p.mesh)
+    }
+
+    /// Leaves out what stands between the camera and the fighters: all beyond `front`, on the way `side`, and what is
+    /// on the lines from the eye to these places. Low things stay.
+    pub fn open(&mut self, eye: Vec3, side: Vec3, front: f32, places: &[Vec3]) -> Result<()> {
+        for p in &mut self.parts {
+            let at = |i: u32| Vec3::from(p.posed[i as usize].pos);
+            let crossed = |f: &[u32; 3]| places.iter().any(|to| crosses(f.map(at), eye, *to));
+            let shown: Vec<[u32; 3]> = if p.thing {
+                let (sum, top) =
+                    p.posed.iter().fold((Vec3::ZERO, 0f32), |(s, t), v| (s + Vec3::from(v.pos), t.max(v.pos[1])));
+                let near = sum.dot(side) > front * p.posed.len() as f32;
+                let hides = top > LOW && (near || !p.rope && p.faces.iter().any(crossed));
+                if hides { vec![] } else { p.faces.clone() }
+            } else {
+                let hides = |f: &[u32; 3]| {
+                    let t = f.map(at);
+                    t.iter().any(|v| v.y > LOW) && (t.iter().all(|v| v.dot(side) > front) || crossed(f))
+                };
+                p.faces.iter().filter(|f| !hides(f)).copied().collect()
+            };
+            if shown != p.shown {
+                p.shown = shown;
+                ensure!(p.send(), "mesh refused");
+            }
+        }
+        Ok(())
     }
 
     /// The node of this name.
@@ -254,6 +307,11 @@ impl Model {
         Ok(id)
     }
 
+    /// Leaves the clips of others, taken for the last match.
+    pub fn forget(&mut self) {
+        self.clips.retain(|i, _| *i < self.names.len());
+    }
+
     pub fn secs(&mut self, clip: usize) -> Result<f32> {
         Ok(self.clip(clip)?.1)
     }
@@ -282,16 +340,73 @@ impl Model {
         Ok(world)
     }
 
+    /// Between two poses: each node's turn from its parent goes on, so that no limb shrinks on the way.
+    pub fn blend(&self, from: &[Mat4], to: &[Mat4], mix: f32) -> Vec<Mat4> {
+        let mut out = to.to_vec();
+        for &(i, parent) in &self.order {
+            let local = |w: &[Mat4]| parent.map_or(w[i], |p| w[p].inverse() * w[i]).to_scale_rotation_translation();
+            let ((s, r, t), (to_s, to_r, to_t)) = (local(from), local(to));
+            let l = Mat4::from_scale_rotation_translation(s.lerp(to_s, mix), r.slerp(to_r, mix), t.lerp(to_t, mix));
+            out[i] = parent.map_or(l, |p| out[p] * l);
+        }
+        out
+    }
+
+    /// Turns a node, and all that hangs on it, where it stands.
+    pub fn turn(&self, world: &mut [Mat4], node: usize, by: Quat) {
+        let at = world[node].w_axis.truncate();
+        let by = Mat4::from_translation(at) * Mat4::from_quat(by) * Mat4::from_translation(-at);
+        let mut moved = vec![false; world.len()];
+        for &(i, parent) in &self.order {
+            moved[i] = i == node || parent.is_some_and(|p| moved[p]);
+            if moved[i] {
+                world[i] = by * world[i];
+            }
+        }
+    }
+
+    /// Its skin's points in this pose.
+    pub fn points(&mut self, world: &[Mat4]) -> impl Iterator<Item = Vec3> + '_ {
+        self.parts.iter_mut().for_each(|p| p.pose(&self.skins, world));
+        self.parts.iter().flat_map(|p| &p.posed).map(|v| v.pos.into())
+    }
+
     pub fn show(&mut self, world: &[Mat4]) -> Result<()> {
+        self.parts.iter_mut().for_each(|p| p.pose(&self.skins, world));
+        // Some motions go through the floor, as deep as a hand is wide: stand them on it.
+        let low = self.parts.iter().flat_map(|p| &p.posed).fold(0f32, |low, v| low.min(v.pos[1]));
+        let lift = (-SOLE - low).max(0.);
         for p in &mut self.parts {
-            p.pose(&self.skins, world);
+            p.posed.iter_mut().for_each(|v| v.pos[1] += lift);
             ensure!(scene::mesh_move(p.mesh, &p.posed), "cannot pose {}", self.file);
         }
         Ok(())
     }
 }
 
+/// The triangle is somewhere between here and there.
+fn crosses([a, b, c]: [Vec3; 3], from: Vec3, to: Vec3) -> bool {
+    let (way, u, v, s) = (to - from, b - a, c - a, from - a);
+    let (p, q) = (way.cross(v), s.cross(u));
+    let turn = 1. / u.dot(p);
+    let (x, y, t) = (s.dot(p) * turn, way.dot(q) * turn, v.dot(q) * turn);
+    x >= 0. && y >= 0. && x + y <= 1. && (0. ..=1.).contains(&t)
+}
+
+#[test]
+fn a_wall_between_the_eye_and_a_fighter_is_seen() {
+    let wall = [Vec3::new(-1., 0., 1.), Vec3::new(1., 0., 1.), Vec3::new(0., 3., 1.)];
+    assert!(crosses(wall, Vec3::new(0., 1., 3.), Vec3::Y));
+    assert!(
+        !crosses(wall, Vec3::new(0., 1., 0.5), Vec3::Y) && !crosses(wall, Vec3::new(3., 1., 3.), Vec3::new(3., 1., 0.))
+    );
+}
+
 impl Part {
+    fn send(&self) -> bool {
+        let moves = self.surface == Surface::Actor;
+        scene::mesh(self.mesh, self.texture, self.surface, moves, &self.posed, self.shown.as_flattened())
+    }
     fn pose(&mut self, skins: &[Vec<(usize, Mat4)>], world: &[Mat4]) {
         let Some(skin) = skins.get(self.skin) else { return };
         let bones: Vec<Mat4> = skin.iter().map(|(node, bind)| world[*node] * *bind).collect();

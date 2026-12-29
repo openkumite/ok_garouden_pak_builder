@@ -1,31 +1,61 @@
-//! The arena and two fighters, and the camera on them.
+//! The arena and its fighters, and the camera on them.
 use crate::{
     Arena, Fighter,
-    fight::{Fight, Phase, Player},
+    fight::{Act, Fight, Mode, Phase, Player},
     model::Model,
 };
 use anyhow::{Context, Result, ensure};
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use kumite_sdk::scene::{self, Filter, Light, Scene, Shadow, Vertex};
 
 const SPARK: u32 = 9000; // its two textures, past the models' numbers
-const BLEND: f32 = 7.;
+const TAN: f32 = 0.31; // of half the camera's angle
+
+const NECK: f32 = 1.3; // the head turns this far from the chest
+const BEHIND: f32 = 2.2; // and does not follow who is farther round
 
 /// A fighter's nodes as last shown, blended into the next motion.
 #[derive(Default)]
 struct Last {
     serial: u32,
     from: Vec<Mat4>,
+    /// Before the head turns to the opponent.
     shown: Vec<Mat4>,
+    /// Where the head looks, and how much of the way it has turned there.
+    aim: Vec3,
+    watch: f32,
 }
 
 #[derive(Default)]
 pub struct View {
     arena: Option<Model>,
-    pub fighters: [Option<Model>; 2],
-    last: [Last; 2],
+    pub fighters: [Option<Model>; 4],
+    last: [Last; 4],
     /// Middle, side, gap: eased.
     camera: Option<(Vec2, Vec2, f32)>,
+    /// Over each fighter's head on the screen, from its middle, in halves of its height.
+    pub heads: Vec<[f32; 2]>,
+    /// How far each face is from the opponent it watches, and from where its motion has it.
+    #[cfg(test)]
+    pub off: Vec<Option<[f32; 2]>>,
+    #[cfg(test)]
+    pub bodies: Vec<crate::body::Pose>,
+}
+
+/// Turns the neck and the head by a share of the way to this direction, as far as they go from the chest.
+fn watch(m: &Model, world: &mut [Mat4], aim: Vec3, share: f32) -> Result<()> {
+    let [chest, neck, head] = [m.node("BB_MUNE")?, m.node("BB_KUBI")?, m.node("BB_ATAMA")?];
+    let ahead = |world: &[Mat4], node: usize| world[node].z_axis.truncate().normalize_or(Vec3::Z);
+    let body = ahead(world, chest);
+    let far = body.angle_between(aim);
+    let aim =
+        if far > NECK { Quat::IDENTITY.slerp(Quat::from_rotation_arc(body, aim), NECK / far) * body } else { aim };
+    let turn = Quat::IDENTITY.slerp(Quat::from_rotation_arc(ahead(world, head), aim), share);
+    let to = turn * ahead(world, head);
+    m.turn(world, neck, Quat::IDENTITY.slerp(turn, 0.4));
+    let rest = Quat::from_rotation_arc(ahead(world, head), to);
+    m.turn(world, head, rest);
+    Ok(())
 }
 
 fn on(p: Vec2, y: f32) -> Vec3 {
@@ -58,7 +88,7 @@ impl View {
         Ok(())
     }
 
-    fn fighter(&mut self, i: usize, p: &Player) -> Result<()> {
+    fn fighter(&mut self, i: usize, p: &Player, foe: Vec3) -> Result<()> {
         let m = self.fighters[i].as_mut().context("no fighter")?;
         let place = Mat4::from_translation(on(p.base, 0.)) * Mat4::from_rotation_y(p.turn);
         let mut world = m.world(place, &[(p.motion.clip, p.tick as f32 / 60.)])?;
@@ -67,14 +97,38 @@ impl View {
             last.serial = p.serial;
             last.from = std::mem::take(&mut last.shown);
         }
-        let mix = (p.tick as f32 + 1.) / BLEND;
-        if mix < 1. {
-            for (w, from) in world.iter_mut().zip(&last.from) {
-                *w = *from * (1. - mix) + *w * mix;
-            }
+        let mix = p.mix();
+        if mix >= 1. {
+            last.from.clear(); // or a motion that starts over would come from there again
+        } else if last.from.len() == world.len() {
+            let pushed = Mat4::from_translation(on(p.pushed, 0.));
+            let from: Vec<Mat4> = last.from.iter().map(|w| pushed * *w).collect();
+            world = m.blend(&from, &world, mix);
+        }
+        let first = last.shown.is_empty() && last.from.is_empty();
+        last.shown.clone_from(&world);
+        let from = world[m.node("BB_ATAMA")?].w_axis.truncate();
+        let chest = world[m.node("BB_MUNE")?].z_axis.truncate();
+        // The chin stays a little down.
+        let aim = ((foe - from).normalize_or(chest) - Vec3::Y * 0.1).normalize_or(Vec3::Z);
+        let ready = matches!(
+            p.act,
+            Act::Stand | Act::Walk(_) | Act::Guard(_) | Act::Block | Act::Strike | Act::Reach | Act::Rise(_)
+        );
+        let sees = p.hp > 0 && ready && chest.angle_between(aim) < BEHIND;
+        let ease = if first { 1. } else { 0.25 };
+        last.aim = last.aim.lerp(aim, ease).normalize_or(aim);
+        last.watch += (f32::from(u8::from(sees)) - last.watch) * ease;
+        #[cfg(test)]
+        let own = world[m.node("BB_ATAMA")?].z_axis.truncate().angle_between(aim);
+        watch(m, &mut world, last.aim, last.watch)?;
+        #[cfg(test)]
+        {
+            let now = world[m.node("BB_ATAMA")?].z_axis.truncate().angle_between(aim);
+            self.bodies.push(crate::body::Joints::new(m)?.pose(&world));
+            self.off.push(sees.then_some([now, own]));
         }
         m.show(&world)?;
-        last.shown = world;
         Ok(())
     }
 
@@ -86,9 +140,9 @@ impl View {
         let toward = [0.3, 0.85, 0.42];
         s.lights[0] = Light { toward, color: [0.55, 0.51, 0.46] };
         s.lights[1] = Light { toward: [-0.6, 0.4, -0.66], color: [0.24, 0.27, 0.36] };
-        if let [a, .., b] | [a @ b] = actors {
-            s.shadow = Some(Shadow { toward, floor: 0., alpha: 0.55, around: [on(*a, 0.).into(), on(*b, 0.).into()] });
-        }
+        let corner = |f: fn(Vec2, Vec2) -> Vec2| actors.iter().copied().reduce(f).unwrap_or_default();
+        let around = [corner(Vec2::min), corner(Vec2::max)].map(|p| on(p, 0.).into());
+        s.shadow = Some(Shadow { toward, floor: 0., alpha: 0.55, around });
         s.meshes = self
             .arena
             .iter()
@@ -98,50 +152,68 @@ impl View {
         s
     }
 
-    pub fn battle(&mut self, f: &Fight, arena: &Arena, aspect: f32) -> Result<()> {
+    pub fn battle(&mut self, f: &Fight, aspect: f32) -> Result<()> {
+        #[cfg(test)]
+        self.off.clear();
+        #[cfg(test)]
+        self.bodies.clear();
         for (i, p) in f.players.iter().enumerate() {
-            self.fighter(i, p)?;
+            let foe = f.foe(i);
+            let head = self.fighters[foe].as_ref().map(|m| m.node("BB_ATAMA")).transpose()?;
+            // Where it was a moment ago is near enough.
+            let at = head.and_then(|h| Some(self.last[foe].shown.get(h)?.w_axis.truncate()));
+            self.fighter(i, p, at.unwrap_or(on(f.players[foe].pos(), 1.6)))?;
         }
-        let at = [0, 1].map(|i| f.players[i].pos());
-        let axis = (at[1] - at[0]).normalize_or(Vec2::X);
-        let (now, wide) = ((at[0] + at[1]) / 2., at[0].distance(at[1]));
-        // Half the height it must show, for both fighters to fit across.
-        let height = |gap: f32| (1.15f32).max((gap / 2. + 0.75) / aspect);
-        let model = self.arena.as_ref().context("no arena")?;
-        // How far back the camera can go before something of the arena hides the fighters.
-        let room = |side: Vec2, far: f32| {
-            let eye = on(now + side * far, 1.25);
-            let free = [at[0] - axis * 0.3, now, at[1] + axis * 0.3].map(|p| model.free(on(p, 1.1), eye));
-            (free.into_iter().fold(1., f32::min) * far - 0.25).min(room(&arena.walls, now, side) - 0.4)
+        let at: Vec<Vec2> = f.players.iter().map(Player::pos).collect();
+        // The fallen of a group are left out, or they would hold the camera.
+        let up = |p: &&Player| p.hp > 0 || f.rules.mode == Mode::Duel || f.phase != Phase::Fight;
+        let seen: Vec<Vec2> = f.players.iter().filter(up).map(Player::pos).collect();
+        let span = |way: Vec2| {
+            let along = seen.iter().map(|p| p.dot(way));
+            (along.clone().fold(f32::MAX, f32::min), along.fold(f32::MIN, f32::max))
         };
-        // From the side, or as near to it as nothing is in the way.
-        let need = height(wide) / 0.31;
-        let mut best = (f32::MIN, axis.perp());
-        for turn in [0f32, 0.3, -0.3, 0.6, -0.6, 0.9, -0.9, 1.2, -1.2] {
-            let side = Vec2::from_angle(turn).rotate(axis.perp());
-            let score = room(side, need + 0.3).min(need) - turn.abs() * 1.6;
-            if score > best.0 {
-                best = (score, side);
-            }
-        }
+        let (left, right) = span(f.right);
+        let (near, far) = span(f.right.perp());
+        let now = f.right * ((left + right) / 2.) + f.right.perp() * ((near + far) / 2.);
+        // Who stands nearer looks wider apart.
+        let wide = right - left + (far - near) * 0.5;
+        // Half the height it must show, for all fighters to fit across.
+        // A group's upper display needs room over the heads.
+        let (least, beside) = if f.players.len() > 2 { (1.6f32, 1.3) } else { (1.15, 0.75) };
+        let height = |gap: f32| least.max((gap / 2. + beside) / aspect);
+        let toward = f.right.perp();
         let (mid, side, gap) = match self.camera {
             Some((mid, side, gap)) if f.phase != Phase::Ready(0) => {
-                (mid.lerp(now, 0.12), side.lerp(best.1, 0.06).normalize_or(best.1), gap + (wide - gap) * 0.08)
+                // By its angle: a throw can turn the pair around.
+                let turn = Vec2::from_angle(side.angle_to(toward) * 0.08);
+                (mid.lerp(now, 0.12), turn.rotate(side), gap + (wide - gap) * 0.08)
             }
-            _ => (now, best.1, wide),
+            _ => (now, toward, wide),
         };
-        let half = height(gap);
-        let far = room(side, half / 0.31 + 0.3).clamp(1.9, half / 0.31);
         self.camera = Some((mid, side, gap));
+        let far = height(gap) / TAN;
         let eye = on(mid + side * far, 1.25);
-        let mut s = self.scene(eye, on(mid, 1.02), 2. * (half / far).atan(), &at);
+        let aside = f.right * 0.3;
+        let mut places = vec![now];
+        places.extend(seen.iter().flat_map(|p| [*p - aside, *p, *p + aside]));
+        let places: Vec<Vec3> = places.iter().flat_map(|p| [0.5, 1.1, 1.7].map(|y| on(*p, y))).collect();
+        let front = seen.iter().map(|p| p.dot(side)).fold(f32::MIN, f32::max) + 0.3;
+        self.arena.as_mut().context("no arena")?.open(eye, on(side, 0.), front, &places)?;
+        let mut s = self.scene(eye, on(mid, 1.02), 2. * TAN.atan(), &at);
+        let out = (Vec3::from(s.eye) - Vec3::from(s.target)).normalize();
+        let right = Vec3::Y.cross(out).normalize();
+        let up = out.cross(right);
+        let over = |p: &Player| {
+            let high = if matches!(p.act, Act::Fall | Act::Down(_)) { 0.9 } else { 1.85 };
+            let way = on(p.pos(), high) - eye;
+            let deep = -way.dot(out).min(-0.1) * TAN;
+            [way.dot(right) / deep, way.dot(up) / deep]
+        };
+        self.heads = f.players.iter().map(over).collect();
         if let Some(hit) = f.impact {
             let glow = Vec3::from(if hit.blocked { [0.35, 0.55, 1.] } else { [1., 0.7, 0.35] });
             let fade = 1. - hit.age as f32 / 16.;
             s.flash = Some(((glow * fade * fade * 1.4).into(), on(hit.at, hit.height).into()));
-            let out = (Vec3::from(s.eye) - Vec3::from(s.target)).normalize();
-            let right = Vec3::Y.cross(out).normalize();
-            let up = out.cross(right);
             let size = if hit.heavy { 0.42 } else { 0.28 } * (0.6 + hit.age as f32 / 12.);
             let v = |x: f32, y: f32| Vertex {
                 pos: (on(hit.at, hit.height) + out * 0.35 + (right * x + up * y) * size).into(),
@@ -168,28 +240,4 @@ impl View {
         scene::show(Some(self.scene(eye, on(at, 1.), 0.64, &[at])));
         Ok(())
     }
-}
-
-/// How far the camera can be from here before a wall is in the way.
-fn room(walls: &[Vec<[f32; 2]>], from: Vec2, way: Vec2) -> f32 {
-    let mut far = 1e9f32;
-    for shape in walls {
-        for (k, a) in shape.iter().enumerate() {
-            let (a, b) = (Vec2::from(*a), Vec2::from(shape[(k + 1) % shape.len()]));
-            let (edge, to) = (b - a, a - from);
-            let turn = way.perp_dot(edge);
-            let (t, u) = (to.perp_dot(edge) / turn, to.perp_dot(way) / turn);
-            if turn.abs() > 1e-6 && t > 0. && (0. ..=1.).contains(&u) {
-                far = far.min(t);
-            }
-        }
-    }
-    far
-}
-
-#[test]
-fn the_camera_stays_in_the_room() {
-    let walls = [vec![[-3., -3.], [-3., 3.], [3., 3.], [3., -3.]]];
-    assert!((room(&walls, Vec2::new(0., 1.), Vec2::Y) - 2.).abs() < 1e-4);
-    assert!((room(&walls, Vec2::new(0., 1.), -Vec2::Y) - 4.).abs() < 1e-4);
 }

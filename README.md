@@ -27,9 +27,20 @@ Add `--without garouden/music` to leave the music out.
 
 ## The game
 
-All 41 fighters in every costume and all 25 arenas, in five modes: **VS CPU**, **VS PLAYER** on one computer,
-**PRACTICE** (the other fighter stands still and recovers), **WATCH** (the computer against itself) and **MOTION GALLERY**.
-A match is the first to two rounds of 60 seconds.
+All 41 fighters in every costume and 24 arenas, behind the disc's own title, menus, choices of fighter and arena, and
+fight display:
+
+- **Versus**: against the **CPU**, **2P** on one computer, **CPU VS CPU**, or **WATCH** any two fighters.
+- **2 VS 2** and **FREE FOR ALL**: four fighters at once. Left / Right sets how many of them are people, 1 to 4; the
+  computer plays the others. Without a pad for each, the first two share the keyboard.
+- **Online**: 1 VS 1, 2 VS 2 or FREE FOR ALL for two to four computers.
+- **Survival**: one opponent after another. A win gives back a part of the health.
+- **Training**: the other fighter stands still and recovers.
+- **Profile**: every motion of a fighter.
+- **Options**: rounds to win, round time and CPU level. They are kept; online matches use the first settings.
+
+Every fighter and costume is open from the start. On the choice of fighters, Left / Right goes on to a second page with
+those the disc keeps for its story or never shows; the builder draws portraits of the twelve it has none of.
 
 | Action | Solo keyboard | Pad |
 | --- | --- | --- |
@@ -37,14 +48,30 @@ A match is the first to two rounds of 60 seconds.
 | Left kick, right kick | J, K | 3, 4 |
 | Another strike | Forward or Down with a button | the same |
 | Throw, or break a throw | U + I | 1 + 2 |
+| Secret technique, for one level | J + K | 3 + 4 |
 | Guard high and middle | hold Back | the same |
 | Guard middle and low | hold Down + Back | the same |
 | Sidestep | Up, Down | the same |
 | Pause, with this list | Enter | Start |
 
 Forward is towards the opponent. When a strike lands or is guarded, press the next one: up to three, and the third hit
-knocks down. In VS PLAYER on one keyboard, the first player has WASD with F, G, V and B, the second the arrows with
-`;`, `'`, `.` and `/`.
+knocks down. Strikes given and taken fill the gauge of the secret technique, which has three levels. The figures beside
+the names show where a fighter is hurt. With two players on one keyboard, the first player has WASD with F, G, V and B,
+the second the arrows with `;`, `'`, `.` and `/`.
+
+## Online
+
+The players meet through a [matchbox](https://github.com/johanhelsing/matchbox) server, which one of you runs:
+
+```sh
+cargo install matchbox_server
+matchbox_server 0.0.0.0:3536
+```
+
+In **Versus → ONLINE** everyone enters the same server address (`ws://HOST:3536`), code and number of players. One creates
+the room and the others join. Everyone chooses their own fighter, and the first player the arena and those of the computer. All need
+the same pak and OpenKumite version. There is no STUN or TURN server, so the players must reach each other directly, as on
+one local network or a VPN.
 
 ## What the alpha covers
 
@@ -54,17 +81,25 @@ The original move lists, damage and computer play are not decoded, so the rules 
 - A strike's button, height, reach and moment of contact are measured on its motion. Damage follows from its speed.
 - Each fighter has twelve strikes and up to three throws, not the whole move list. Grapplers with few strikes have some on
   two buttons.
+- The secret technique is a fighter's strongest strike with double damage. What fills its gauge is this pak's own rule.
+- Four fighters at once and online play are additions: the original has neither.
+- Heads turn to the opponent as far as a neck goes, on top of the motions.
+- Bodies keep apart by the shape of trunk, arms and legs, measured on each fighter's model. Fists and the kicking leg may
+  go a little into whom they hit.
 - Which sound goes with what is a guess from the sounds' shape, as are the arenas' names and songs.
-- The walls are the disc's, but for two arenas without collision files.
+- The walls are the disc's, but for the cherry trees, which have no collision file. An unfinished copy of the dojo that
+  the disc's own game does not use is left out.
+- Breakable things stand whole. What is between the camera and the fighters is not drawn.
 
-Missing: story, survival and character making, ground fighting, special states, breakable objects and moving arenas,
-cloth, faces and hand poses, movies, voices of the story, settings, saves and online play.
+Missing: story, tournaments and character making, ground fighting, special states, breakable objects and moving arenas,
+cloth, faces and hand poses, movies, and voices of the story.
 
 ## Development
 
-- `src/` is the builder, as a command line and as OpenKumite's module.
+- `src/` is the builder, as a command line and as OpenKumite's module. `portrait.rs` draws the missing portraits.
 - `game/src/`: `model.rs` reads the GLBs, `moves.rs` finds and measures a fighter's motions, `fight.rs` has the rules,
-  `cpu.rs` the computer's pad, `view.rs` the camera, `ui.rs` the screens.
+  `cpu.rs` the computer's pad, `view.rs` the camera, `screen.rs` draws the disc's menu scenes, `ui.rs` puts the game's
+  state in them, and `online.rs` has the rooms.
 - `sh check.sh` runs formatting, Clippy and the tests. These variables add a build with and without music, every fighter,
   costume and clip, a match in every arena, and pictures from the engine:
 

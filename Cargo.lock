@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "garouden_pak"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -798,9 +798,12 @@ dependencies = [
 
 [[package]]
 name = "ok_garouden_pak_builder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "glam",
+ "gltf",
+ "image",
  "kumite_pak",
  "ok_converter_common",
  "ok_garouden_converter",

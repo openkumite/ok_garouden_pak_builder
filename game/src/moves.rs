@@ -1,6 +1,9 @@
 //! What a fighter can do, found among the clips of their GLB. The disc's own move tables are not decoded: a strike's
 //! button, height, reach and moment of contact are measured on its motion.
-use crate::model::Model;
+use crate::{
+    body::{Joints, Pose, Size},
+    model::Model,
+};
 use anyhow::{Context, Result};
 use glam::{Mat4, Vec2, Vec3};
 
@@ -31,11 +34,16 @@ pub struct Motion {
     pub ticks: u32,
     /// Where the hip is over the floor, 30 a second: motions carry their own steps, in metres, ahead is +y.
     pub root: Vec<Vec2>,
+    /// The joints at the same moments, in the motion's own space.
+    pub body: Vec<Pose>,
     pub strike: Option<Strike>,
     pub lying: Option<Lying>,
 }
 
 impl Motion {
+    pub fn body(&self, tick: u32) -> Option<&Pose> {
+        self.body.get((tick.min(self.ticks) / 2) as usize).or(self.body.last())
+    }
     pub fn root(&self, tick: u32) -> Vec2 {
         let at = tick.min(self.ticks) as f32 / 2.;
         let i = (at as usize).min(self.root.len().saturating_sub(1));
@@ -69,6 +77,7 @@ impl Strike {
 /// Every motion a fighter uses. Those by side: straight, from their left, from their right.
 #[derive(Clone, Debug, Default)]
 pub struct Kit {
+    pub size: Size,
     pub stand: Motion,
     /// Ahead, back, left, right.
     pub walk: [Motion; 4],
@@ -77,6 +86,8 @@ pub struct Kit {
     pub reach: Motion,
     /// Throws and holds: the attacker's motion and the victim's, in one space.
     pub throws: Vec<[Motion; 2]>,
+    /// The victims' halves as clips of each other fighter's own model.
+    pub victims: Vec<Vec<usize>>,
     /// High and low.
     pub guard: [Motion; 2],
     /// By level, then side.
@@ -98,6 +109,7 @@ struct Find<'a> {
     feet: [usize; 2],
     hands: [usize; 2],
     chest: usize,
+    joints: Joints,
 }
 
 fn flat(v: Vec3) -> Vec2 {
@@ -115,6 +127,7 @@ impl Find<'_> {
             let at = |n: usize| w[n].w_axis.truncate();
             let hip = at(self.hip);
             out.root.push(flat(hip));
+            out.body.push(self.joints.pose(&w));
             let limbs = [self.hands[0], self.hands[1], self.feet[0], self.feet[1]].map(at);
             for (limb, p) in limbs.into_iter().enumerate() {
                 // A foot on its way or on the floor is a step, not a kick.
@@ -155,13 +168,19 @@ impl Find<'_> {
 }
 
 /// Clips among the strikes that are none, or belong to one they follow.
-const OTHER: [&str; 27] = [
+const OTHER: [&str; 29] = [
     "WALK", "UKE", "WEAV", "GUARD", "YARA", "SABAKI", "ATE", "TUKAMI", "HIZA", "KNEE", "COMB", "_HIT", "_GS", "_GD",
     "STOPING", "SWAY", "KUBI", "BACKSTEP", "DUCK", "CROSS", "ROUND", "POSE", "HEADBAD", "START", "WIN", "SETUP",
-    "_TAME",
+    "_TAME", "THROW", "KAGAMI",
 ];
 
 impl Kit {
+    /// The strongest strike, the secret technique's.
+    // shortcut: the original has one for each fighter, until its move tables are decoded.
+    pub fn secret(&self) -> &Motion {
+        let damage = |m: &&Motion| m.strike.map_or(0, |s| s.damage());
+        self.strikes.iter().flatten().max_by_key(damage).unwrap_or(&self.stand)
+    }
     pub fn new(m: &mut Model) -> Result<Self> {
         let mut f = Find {
             hip: m.node("BB_HIP")?,
@@ -169,12 +188,15 @@ impl Kit {
             feet: [m.node("BB_ASHI3_L")?, m.node("BB_ASHI3_R")?],
             hands: [m.node("BB_HAND_L")?, m.node("BB_HAND_R")?],
             chest: m.node("BB_MUNE")?,
+            joints: Joints::new(m)?,
             m,
         };
         let own: Vec<(usize, String)> =
             f.m.names.iter().enumerate().filter_map(|(i, n)| Some((i, n.strip_prefix("own/")?.to_owned()))).collect();
         let has = |s: &str| own.iter().find(|(_, n)| n.contains(s)).map(|x| x.0);
         let mut kit = Kit { stand: f.motion(has("STAND").context("no stance")?)?, ..Default::default() };
+        let world = f.m.world(Mat4::IDENTITY, &[(kit.stand.clip, 0.)])?;
+        kit.size = f.joints.size(f.m, &world);
         for (out, way) in kit.walk.iter_mut().zip(["F", "B", "L", "R"]) {
             // Some fighters only walk the common way.
             let own = own[..own.len().min(12)].iter().find(|(_, n)| {
@@ -191,7 +213,12 @@ impl Kit {
         let end =
             own.iter().position(|(_, n)| n.contains("C00_TUKAMI_NEW") || n.contains("COMB_")).unwrap_or(own.len());
         let mut found: Vec<Motion> = vec![];
-        for (i, name) in &own[..end.clamp(24.min(own.len()), 40.min(own.len()))] {
+        let end = end.clamp(24.min(own.len()), 40.min(own.len()));
+        for (k, (i, name)) in own.iter().enumerate() {
+            // A boxer has their right hand's among the combinations.
+            if k >= end && found.iter().any(|m: &Motion| m.strike.is_some_and(|s| s.limb == 1)) {
+                break;
+            }
             let pair = name.ends_with("_N") || name.ends_with("_Y") || name.contains("_N_") || name.contains("_Y_");
             if pair || OTHER.iter().any(|o| name.contains(o)) {
                 continue;
@@ -214,6 +241,9 @@ impl Kit {
                     .or_else(|| found.iter().find(|m| of(m, button)))
                     .or_else(|| found.iter().find(|m| of(m, button ^ 1) && at(m)))
                     .or_else(|| found.iter().find(|m| of(m, button ^ 1)))
+                    // One who never kicks has that side's punches there.
+                    .or_else(|| found.iter().filter(|m| of(m, button % 2)).nth(way))
+                    .or_else(|| found.iter().rfind(|m| of(m, button % 2)))
                     .or_else(|| found.first());
                 strikes[way] = pick.with_context(|| format!("no strikes in {}", f.m.file))?.clone();
             }
@@ -225,8 +255,10 @@ impl Kit {
                 .iter()
                 .enumerate()
                 .filter(|(_, n)| {
-                    let not =
-                        ["_E_N", "PUSH", "OSHI", "HIKIZURI", "HAJIKI", "END", "KABE", "HAIGO", "DOWN", "ATE", "SABAKI"];
+                    let not = [
+                        "_E_N", "WALL", "PUSH", "OSHI", "HIKIZURI", "HAJIKI", "END", "KABE", "HAIGO", "DOWN", "ATE",
+                        "SABAKI",
+                    ];
                     !not.iter().any(|x| n.contains(x))
                 })
                 .filter_map(|(i, n)| {

@@ -1,4 +1,6 @@
 //! The native CLI and OpenKumite's WASI builder share one conversion.
+mod portrait;
+
 use anyhow::{Context, Result, ensure};
 use ok_converter_common::io::Vfs;
 use ok_converter_common::psx::{Pcm, flac};
@@ -20,7 +22,7 @@ pub const GAME: Game = Game {
     inputs: &[Input {
         id: "garouden",
         name: "Garouden Breakblow: Fist or Twist",
-        about: "PlayStation 2, Japan (SLPS-25747). Versus CPU, local versus, practice and motion gallery.",
+        about: "PlayStation 2, Japan (SLPS-25747). One to four players, online play, survival, training and motion gallery.",
         choose: "Choose a CHD or ISO, or a ZIP or 7z of the disc.",
         required: true,
         kind: InputKind::Image,
@@ -31,14 +33,21 @@ pub const GAME: Game = Game {
 };
 
 /// The menu pictures, by the resource numbers of the disc.
-const PICTURES: std::ops::Range<usize> = 5220..5694;
+const PICTURES: std::ops::Range<usize> = 5429..5947;
+/// The scenes: the fight's display, the lists, the title, and the choices of fighters and arena.
+const SCREENS: [u32; 5] = [5225, 5306, 5320, 5390, 5589];
+
+/// Those that this builder draws.
+const PORTRAITS: &str = "images/portraits/";
 
 /// What the game reads of the converter's files, under the same names.
 fn wanted(path: &str) -> Option<String> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let id = name.split('_').next().and_then(|n| n.parse().ok()).unwrap_or(0);
     let keep = match path.split('/').next()? {
-        "images" => matches!(id, 5220 | 5322 | 5323 | 5429..=5504 | 5511..=5586 | 5612..=5634),
+        "images" if path.starts_with(PORTRAITS) => true,
+        "images" => matches!(id, 5429..=5504 | 5511..=5586 | 5612..=5634 | 5938..=5941 | 5944..=5946),
+        "models" if path.starts_with("models/other/") => SCREENS.contains(&id),
         "sfx" => path.starts_with("sfx/effects/"),
         "vfx" => name == "HIT_S_t01.png" || name == "GUARD_B_t01.png",
         _ => true,
@@ -84,6 +93,10 @@ impl PakBuilder for Garouden {
         ensure!(arenas.as_array().is_some_and(|a| a.len() == ARENAS), "Incomplete arenas");
         step("Pictures")?;
         let images = scenes::images(&res, &files, PICTURES)?;
+        let screens = scenes::others(&res, &files)?;
+        let screens: Vec<&str> =
+            screens.iter().filter_map(|s| s["file"].as_str()).filter(|f| wanted(f).is_some()).collect();
+        ensure!(screens.len() == SCREENS.len(), "Incomplete menus");
         tables::effects(&res, &files)?;
         step("Sound")?;
         audio::banks(&res, &files)?;
@@ -106,7 +119,28 @@ impl PakBuilder for Garouden {
         }
         let pictures: Vec<&Value> = images.as_array().context("no pictures")?.iter().map(|i| &i["file"]).collect();
         let pictures: Vec<_> = pictures.into_iter().filter(|f| f.as_str().and_then(wanted).is_some()).collect();
-        let index = json!({"format": 1, "fighters": fighters, "arenas": arenas, "pictures": pictures, "music": songs});
+        step("Portraits")?;
+        let mut pictures: Vec<Value> = pictures.into_iter().cloned().collect();
+        for f in fighters.iter().filter_map(Value::as_object) {
+            let text = |key: &str| f.get(key).and_then(Value::as_str).context("broken fighter");
+            let who = text("id")?.trim_start_matches('c');
+            if pictures.iter().filter_map(Value::as_str).any(|p| p.contains(&format!("_Lp1_{who}_"))) {
+                continue;
+            }
+            job.go()?;
+            let costumes = f.get("costumes").and_then(Value::as_array).context("no costumes")?;
+            let costumes: Vec<&str> = costumes.iter().filter_map(Value::as_str).collect();
+            for (costume, png) in costumes.iter().zip(portrait::draw(&work.read(text("file")?)?, &costumes)?) {
+                // "costume 1 2P"
+                let [_, number, player] = costume.split(' ').collect::<Vec<_>>()[..] else {
+                    anyhow::bail!("an unknown costume {costume}")
+                };
+                let file = format!("{PORTRAITS}own_Lp{}_{who}_{number}.png", player.trim_end_matches('P'));
+                files.write(&file, &png)?;
+                pictures.push(file.into());
+            }
+        }
+        let index = json!({"format": 3, "fighters": fighters, "arenas": arenas, "pictures": pictures, "screens": screens, "music": songs});
         files.write("index.json", index.to_string().as_bytes())?;
         step("Writing the pak")?;
         let pak = Pak::new(&GAME, LOGIC, job, out)?;
@@ -121,10 +155,18 @@ mod tests {
 
     #[test]
     fn only_what_the_game_reads_is_kept() {
-        for path in ["models/fighters/c01_tan.glb", "sfx/effects/common_045.wav", "images/x/5429_Lp1_01_1.png"] {
+        for path in [
+            "models/fighters/c01_tan.glb",
+            "sfx/effects/common_045.wav",
+            "images/x/5429_Lp1_01_1.png",
+            "models/other/5320_base.glb",
+            "images/portraits/own_Lp1_14_1.png",
+        ] {
             assert_eq!(wanted(path).as_deref(), Some(path));
         }
-        for path in ["sfx/voices/sys_str_01.wav", "images/x/5325_y.png", "vfx/blood_spot.png"] {
+        for path in
+            ["sfx/voices/sys_str_01.wav", "images/x/5505_y.png", "models/other/6376_tom_bg01.glb", "vfx/blood_spot.png"]
+        {
             assert_eq!(wanted(path), None, "{path}");
         }
         assert!(played("m01_title") && played("m26_pre_temp.flac") && !played("m41_ending"));

@@ -3,7 +3,7 @@ members = ["game"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -11,6 +11,9 @@ publish = false
 [workspace.dependencies]
 anyhow = "1"
 serde_json = "1"
+glam = { version = "=0.34.3", features = ["libm", "scalar-math"] }
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_materials_unlit"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -43,6 +46,9 @@ crate-type = ["cdylib"]
 [dependencies]
 serde_json.workspace = true
 anyhow.workspace = true
+glam.workspace = true
+gltf.workspace = true
+image.workspace = true
 ok_converter_common = { git = "https://github.com/openkumite/ok_converter_common", branch = "main", default-features = false, features = ["disc", "psx"] }
 ok_garouden_converter = { git = "https://github.com/openkumite/ok_garouden_converter", branch = "main" }
 ok_pak_common = { git = "https://github.com/openkumite/ok_pak_common", branch = "main", features = ["builder"] }
