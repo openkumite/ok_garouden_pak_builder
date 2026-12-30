@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "garouden_pak"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "ok_garouden_pak_builder"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "glam",
