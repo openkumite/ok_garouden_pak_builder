@@ -49,7 +49,11 @@ fn wanted(path: &str) -> Option<String> {
         "images" => matches!(id, 5429..=5504 | 5511..=5586 | 5612..=5634 | 5938..=5941 | 5944..=5946),
         "models" if path.starts_with("models/other/") => SCREENS.contains(&id),
         "sfx" => path.starts_with("sfx/effects/"),
-        "vfx" => name == "HIT_S_t01.png" || name == "GUARD_B_t01.png",
+        // (Cross-fight plays the tables of the hit and the guard; the game itself draws two of the pictures)
+        "vfx" => matches!(
+            name,
+            "effects.json" | "HIT_S_t01.png" | "HIT_S_t02.png" | "HIT_S_t03.png" | "ase_05_fr4.png" | "GUARD_B_t01.png"
+        ),
         _ => true,
     };
     keep.then(|| path.to_owned())
