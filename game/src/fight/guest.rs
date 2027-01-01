@@ -248,6 +248,21 @@ impl Guest {
         self.settle(at);
         win.ticks + 60
     }
+    /// The same before the first round; 0: they have no entrance.
+    pub fn enter(&mut self, at: Vec3, forward: Vec3) -> u32 {
+        self.pose(at, forward);
+        let kit = Arc::clone(&self.fight.kits[0]);
+        if kit.intro.ticks <= kit.stand.ticks {
+            return 0;
+        }
+        self.fight.phase = Phase::Over(0);
+        // They end where they will stand.
+        let turn = towards(forward.xz());
+        let base = at.xz() - turned(kit.intro.root(kit.intro.ticks), turn);
+        self.fight.players[0].enter(Act::Pose, &kit.intro, base, turn);
+        self.settle(at);
+        kit.intro.ticks
+    }
     pub fn reset(&mut self, at: Vec3, other: Vec3) {
         self.health = 10000;
         for p in &mut self.fight.players {
@@ -707,6 +722,15 @@ mod tests {
         assert!(thrown == [0; 2] || thrown == [10000 - SLAM * POINT, 10000], "{who}: {thrown:?}");
         println!("{who}: {landed} of 4 land");
         assert!(landed >= 3, "{who}: {landed} of 4 strikes land");
+        let ticks = g[0].enter(Vec3::ZERO, Vec3::Z);
+        let (first, mut moved, mut heard) = (g[0].matrices(), 0., 0);
+        for _ in 0..ticks {
+            step(&mut g, [pad(0); 2]);
+            heard += g[0].calls().len();
+            moved = first.iter().zip(g[0].matrices()).map(|(a, b)| a.w_axis.distance(b.w_axis)).fold(moved, f32::max);
+        }
+        println!("{who} enters in {ticks} ticks with {heard} sounds, moves by {moved:.1}");
+        assert!(ticks == 0 || moved > 0.1, "{who} enters like a statue");
         g[0].win(Vec3::ZERO, Vec3::Z);
         (0..30).for_each(|_| step(&mut g, [pad(0); 2]));
         assert!(g[0].matrices().iter().all(|m| m.is_finite()));
